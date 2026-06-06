@@ -83,6 +83,7 @@
  * */
 #define MAX_WS_HDR_SZ 14
 #define MIN_WS_HDR_SZ 2
+#define REAL_IP_HEADER "X-Bauer-Real-IP"
 
 /*! \brief Structure definition for session */
 struct ast_websocket {
@@ -774,6 +775,37 @@ static char *websocket_combine_key(const char *key, char *res, int res_size)
 	return res;
 }
 
+static void websocket_set_remote_address(struct ast_websocket *session,
+	const struct ast_sockaddr *peer_address, const char *real_ip)
+{
+	struct ast_sockaddr real_address;
+	char *value;
+
+	ast_sockaddr_copy(&session->remote_address, peer_address);
+
+	if (ast_strlen_zero(real_ip)) {
+		return;
+	}
+
+	value = ast_strdupa(real_ip);
+	value = ast_strip(value);
+	if (!ast_sockaddr_parse(&real_address, value, 0)) {
+		ast_log(LOG_WARNING, "Ignoring invalid %s header value '%s' from WebSocket peer '%s'\n",
+			REAL_IP_HEADER, value, ast_sockaddr_stringify(peer_address));
+		return;
+	}
+
+	/* An address-only header has no client port, so retain the proxy socket port. */
+	if (!ast_sockaddr_port(&real_address)) {
+		ast_sockaddr_set_port(&real_address, ast_sockaddr_port(peer_address));
+	}
+
+	ast_debug(2, "WebSocket peer '%s' reported real client address '%s' using %s\n",
+		ast_sockaddr_stringify(peer_address), ast_sockaddr_stringify(&real_address),
+		REAL_IP_HEADER);
+	ast_sockaddr_copy(&session->remote_address, &real_address);
+}
+
 static void websocket_bad_request(struct ast_tcptls_session_instance *ser)
 {
 	struct ast_str *http_header = ast_str_create(64);
@@ -791,6 +823,7 @@ int AST_OPTIONAL_API_NAME(ast_websocket_uri_cb)(struct ast_tcptls_session_instan
 {
 	struct ast_variable *v;
 	const char *upgrade = NULL, *key = NULL, *key1 = NULL, *key2 = NULL, *protos = NULL;
+	const char *real_ip = NULL;
 	char *requested_protocols = NULL, *protocol = NULL;
 	int version = 0, flags = 1;
 	struct ast_websocket_protocol *protocol_handler = NULL;
@@ -823,6 +856,8 @@ int AST_OPTIONAL_API_NAME(ast_websocket_uri_cb)(struct ast_tcptls_session_instan
 			if (sscanf(v->value, "%30d", &version) != 1) {
 				version = 0;
 			}
+		} else if (!strcasecmp(v->name, REAL_IP_HEADER)) {
+			real_ip = v->value;
 		}
 	}
 
@@ -974,7 +1009,7 @@ int AST_OPTIONAL_API_NAME(ast_websocket_uri_cb)(struct ast_tcptls_session_instan
 
 	/* Populate the session with all the needed details */
 	session->stream = ser->stream;
-	ast_sockaddr_copy(&session->remote_address, &ser->remote_address);
+	websocket_set_remote_address(session, &ser->remote_address, real_ip);
 	session->opcode = -1;
 	session->reconstruct = DEFAULT_RECONSTRUCTION_CEILING;
 	session->secure = ast_iostream_get_ssl(ser->stream) ? 1 : 0;
