@@ -51,21 +51,27 @@
 #define MAX_PROTOCOL_BUCKETS 7
 
 #ifdef LOW_MEMORY
+/*! \brief Size of the pre-determined buffer for WebSocket frames */
+#define MAXIMUM_FRAME_SIZE 8192
+
 /*! \brief Default reconstruction size for multi-frame payload reconstruction. If exceeded the next frame will start a
  *         payload.
  */
-#define DEFAULT_RECONSTRUCTION_CEILING AST_WEBSOCKET_MAX_RX_PAYLOAD_SIZE
+#define DEFAULT_RECONSTRUCTION_CEILING 8192
 
 /*! \brief Maximum reconstruction size for multi-frame payload reconstruction. */
-#define MAXIMUM_RECONSTRUCTION_CEILING AST_WEBSOCKET_MAX_RX_PAYLOAD_SIZE
+#define MAXIMUM_RECONSTRUCTION_CEILING 8192
 #else
+/*! \brief Size of the pre-determined buffer for WebSocket frames */
+#define MAXIMUM_FRAME_SIZE 65535
+
 /*! \brief Default reconstruction size for multi-frame payload reconstruction. If exceeded the next frame will start a
  *         payload.
  */
-#define DEFAULT_RECONSTRUCTION_CEILING AST_WEBSOCKET_MAX_RX_PAYLOAD_SIZE
+#define DEFAULT_RECONSTRUCTION_CEILING MAXIMUM_FRAME_SIZE
 
 /*! \brief Maximum reconstruction size for multi-frame payload reconstruction. */
-#define MAXIMUM_RECONSTRUCTION_CEILING AST_WEBSOCKET_MAX_RX_PAYLOAD_SIZE
+#define MAXIMUM_RECONSTRUCTION_CEILING MAXIMUM_FRAME_SIZE
 #endif
 
 /*! \brief Maximum size of a websocket frame header
@@ -77,6 +83,7 @@
  * */
 #define MAX_WS_HDR_SZ 14
 #define MIN_WS_HDR_SZ 2
+#define REAL_IP_HEADER "X-Bauer-Real-IP"
 
 /*! \brief Structure definition for session */
 struct ast_websocket {
@@ -94,30 +101,8 @@ struct ast_websocket {
 	struct websocket_client *client;    /*!< Client object when connected as a client websocket */
 	char session_id[AST_UUID_STR_LEN];  /*!< The identifier for the websocket session */
 	uint16_t close_status_code;         /*!< Status code sent in a CLOSE frame upon shutdown */
-	char buf[AST_WEBSOCKET_MAX_RX_PAYLOAD_SIZE];	    /*!< Fixed buffer for reading data into */
+	char buf[MAXIMUM_FRAME_SIZE];	    /*!< Fixed buffer for reading data into */
 };
-
-const char *ast_websocket_type_to_str(enum ast_websocket_type type)
-{
-	switch (type) {
-	case AST_WS_TYPE_CLIENT_PERSISTENT:
-		return "persistent";
-	case AST_WS_TYPE_CLIENT_PER_CALL:
-		return "per_call";
-	case AST_WS_TYPE_CLIENT_PER_CALL_CONFIG:
-		return "per_call_config";
-	case AST_WS_TYPE_CLIENT:
-		return "client";
-	case AST_WS_TYPE_INBOUND:
-		return "inbound";
-	case AST_WS_TYPE_SERVER:
-		return "server";
-	case AST_WS_TYPE_ANY:
-		return "any";
-	default:
-		return "unknown";
-	}
-}
 
 /*! \brief Hashing function for protocols */
 static int protocol_hash_fn(const void *obj, const int flags)
@@ -195,7 +180,7 @@ static void session_destroy_fn(void *obj)
 		if (session->stream) {
 			ast_iostream_close(session->stream);
 			session->stream = NULL;
-			ast_debug(3, "WebSocket connection %s '%s' closed\n", session->client ? "to" : "from",
+			ast_verb(2, "WebSocket connection %s '%s' closed\n", session->client ? "to" : "from",
 				ast_sockaddr_stringify(&session->remote_address));
 		}
 	}
@@ -273,7 +258,7 @@ int AST_OPTIONAL_API_NAME(ast_websocket_server_add_protocol2)(struct ast_websock
 	ao2_link_flags(server->protocols, protocol, OBJ_NOLOCK);
 	ao2_unlock(server->protocols);
 
-	ast_debug(1, "WebSocket registered sub-protocol '%s'\n", protocol->name);
+	ast_verb(5, "WebSocket registered sub-protocol '%s'\n", protocol->name);
 	ao2_ref(protocol, -1);
 
 	return 0;
@@ -295,7 +280,7 @@ int AST_OPTIONAL_API_NAME(ast_websocket_server_remove_protocol)(struct ast_webso
 	ao2_unlink(server->protocols, protocol);
 	ao2_ref(protocol, -1);
 
-	ast_debug(1, "WebSocket unregistered sub-protocol '%s'\n", name);
+	ast_verb(5, "WebSocket unregistered sub-protocol '%s'\n", name);
 
 	return 0;
 }
@@ -666,7 +651,7 @@ int AST_OPTIONAL_API_NAME(ast_websocket_read)(struct ast_websocket *session, cha
 		/* Now read the rest of the payload */
 		*payload = &session->buf[frame_size]; /* payload will start here, at the end of the options, if any */
 		frame_size = frame_size + (*payload_len); /* final frame size is header + optional headers + payload data */
-		if (frame_size > AST_WEBSOCKET_MAX_RX_PAYLOAD_SIZE) {
+		if (frame_size > MAXIMUM_FRAME_SIZE) {
 			ast_log(LOG_WARNING, "Cannot fit huge websocket frame of %zu bytes\n", frame_size);
 			/* The frame won't fit :-( */
 			ast_websocket_close(session, 1009);
@@ -790,6 +775,37 @@ static char *websocket_combine_key(const char *key, char *res, int res_size)
 	return res;
 }
 
+static void websocket_set_remote_address(struct ast_websocket *session,
+	const struct ast_sockaddr *peer_address, const char *real_ip)
+{
+	struct ast_sockaddr real_address;
+	char *value;
+
+	ast_sockaddr_copy(&session->remote_address, peer_address);
+
+	if (ast_strlen_zero(real_ip)) {
+		return;
+	}
+
+	value = ast_strdupa(real_ip);
+	value = ast_strip(value);
+	if (!ast_sockaddr_parse(&real_address, value, 0)) {
+		ast_log(LOG_WARNING, "Ignoring invalid %s header value '%s' from WebSocket peer '%s'\n",
+			REAL_IP_HEADER, value, ast_sockaddr_stringify(peer_address));
+		return;
+	}
+
+	/* An address-only header has no client port, so retain the proxy socket port. */
+	if (!ast_sockaddr_port(&real_address)) {
+		ast_sockaddr_set_port(&real_address, ast_sockaddr_port(peer_address));
+	}
+
+	ast_debug(2, "WebSocket peer '%s' reported real client address '%s' using %s\n",
+		ast_sockaddr_stringify(peer_address), ast_sockaddr_stringify(&real_address),
+		REAL_IP_HEADER);
+	ast_sockaddr_copy(&session->remote_address, &real_address);
+}
+
 static void websocket_bad_request(struct ast_tcptls_session_instance *ser)
 {
 	struct ast_str *http_header = ast_str_create(64);
@@ -807,6 +823,7 @@ int AST_OPTIONAL_API_NAME(ast_websocket_uri_cb)(struct ast_tcptls_session_instan
 {
 	struct ast_variable *v;
 	const char *upgrade = NULL, *key = NULL, *key1 = NULL, *key2 = NULL, *protos = NULL;
+	const char *real_ip = NULL;
 	char *requested_protocols = NULL, *protocol = NULL;
 	int version = 0, flags = 1;
 	struct ast_websocket_protocol *protocol_handler = NULL;
@@ -839,6 +856,8 @@ int AST_OPTIONAL_API_NAME(ast_websocket_uri_cb)(struct ast_tcptls_session_instan
 			if (sscanf(v->value, "%30d", &version) != 1) {
 				version = 0;
 			}
+		} else if (!strcasecmp(v->name, REAL_IP_HEADER)) {
+			real_ip = v->value;
 		}
 	}
 
@@ -986,11 +1005,11 @@ int AST_OPTIONAL_API_NAME(ast_websocket_uri_cb)(struct ast_tcptls_session_instan
 		return 0;
 	}
 
-	ast_debug(3, "WebSocket connection from '%s' for protocol '%s' accepted using version '%d'\n", ast_sockaddr_stringify(&ser->remote_address), protocol ? : "", version);
+	ast_verb(2, "WebSocket connection from '%s' for protocol '%s' accepted using version '%d'\n", ast_sockaddr_stringify(&ser->remote_address), protocol ? : "", version);
 
 	/* Populate the session with all the needed details */
 	session->stream = ser->stream;
-	ast_sockaddr_copy(&session->remote_address, &ser->remote_address);
+	websocket_set_remote_address(session, &ser->remote_address, real_ip);
 	session->opcode = -1;
 	session->reconstruct = DEFAULT_RECONSTRUCTION_CEILING;
 	session->secure = ast_iostream_get_ssl(ser->stream) ? 1 : 0;
@@ -1107,8 +1126,7 @@ int AST_OPTIONAL_API_NAME(ast_websocket_remove_protocol)(const char *name, ast_w
  * The returned host will contain the address and optional port while
  * path will contain everything after the address/port if included.
  */
-static int websocket_client_parse_uri(const char *uri, char **host,
-	struct ast_str **path, char **userinfo)
+static int websocket_client_parse_uri(const char *uri, char **host, struct ast_str **path)
 {
 	struct ast_uri *parsed_uri = ast_uri_parse_websocket(uri);
 
@@ -1117,7 +1135,6 @@ static int websocket_client_parse_uri(const char *uri, char **host,
 	}
 
 	*host = ast_uri_make_host_with_port(parsed_uri);
-	*userinfo = ast_strdup(ast_uri_user_info(parsed_uri));
 
 	if (ast_uri_path(parsed_uri) || ast_uri_query(parsed_uri)) {
 		*path = ast_str_create(64);
@@ -1230,10 +1247,6 @@ struct websocket_client {
 	struct ast_tcptls_session_args *args;
 	/*! tcptls connection instance */
 	struct ast_tcptls_session_instance *ser;
-	/*! Authentication userid:password */
-	char *userinfo;
-	/*! Suppress connection log messages */
-	int suppress_connection_msgs;
 };
 
 static void websocket_client_destroy(void *obj)
@@ -1248,7 +1261,6 @@ static void websocket_client_destroy(void *obj)
 	ast_free(client->key);
 	ast_free(client->resource_name);
 	ast_free(client->host);
-	ast_free(client->userinfo);
 }
 
 static struct ast_websocket * websocket_client_create(
@@ -1262,17 +1274,9 @@ static struct ast_websocket * websocket_client_create(
 		return NULL;
 	}
 
-	if (!ast_uuid_generate_str(ws->session_id, sizeof(ws->session_id))) {
-		ast_log(LOG_ERROR, "Unable to allocate websocket session_id\n");
-		ao2_ref(ws, -1);
-		*result = WS_ALLOCATE_ERROR;
-		return NULL;
-	}
-
 	if (!(ws->client = ao2_alloc(
 		      sizeof(*ws->client), websocket_client_destroy))) {
 		ast_log(LOG_ERROR, "Unable to allocate websocket client\n");
-		ao2_ref(ws, -1);
 		*result = WS_ALLOCATE_ERROR;
 		return NULL;
 	}
@@ -1284,18 +1288,10 @@ static struct ast_websocket * websocket_client_create(
 	}
 
 	if (websocket_client_parse_uri(
-			options->uri, &ws->client->host, &ws->client->resource_name,
-			&ws->client->userinfo)) {
+		    options->uri, &ws->client->host, &ws->client->resource_name)) {
 		ao2_ref(ws, -1);
 		*result = WS_URI_PARSE_ERROR;
 		return NULL;
-	}
-
-	if (ast_strlen_zero(ws->client->userinfo)
-		&& !ast_strlen_zero(options->username)
-		&& !ast_strlen_zero(options->password)) {
-		ast_asprintf(&ws->client->userinfo, "%s:%s", options->username,
-			options->password);
 	}
 
 	if (!(ws->client->args = websocket_client_args_create(
@@ -1303,15 +1299,11 @@ static struct ast_websocket * websocket_client_create(
 		ao2_ref(ws, -1);
 		return NULL;
 	}
-
-	ws->client->suppress_connection_msgs = options->suppress_connection_msgs;
-	ws->client->args->suppress_connection_msgs = options->suppress_connection_msgs;
 	ws->client->protocols = ast_strdup(options->protocols);
+
 	ws->client->version = 13;
 	ws->opcode = -1;
 	ws->reconstruct = DEFAULT_RECONSTRUCTION_CEILING;
-	ws->timeout = options->timeout;
-
 	return ws;
 }
 
@@ -1332,29 +1324,17 @@ static enum ast_websocket_result websocket_client_handle_response_code(
 	case 101:
 		return 0;
 	case 400:
-		if (!client->suppress_connection_msgs) {
-			ast_log(LOG_ERROR, "Received response 400 - Bad Request "
-				"- from %s\n", client->host);
-		}
+		ast_log(LOG_ERROR, "Received response 400 - Bad Request "
+			"- from %s\n", client->host);
 		return WS_BAD_REQUEST;
-	case 401:
-		if (!client->suppress_connection_msgs) {
-			ast_log(LOG_ERROR, "Received response 401 - Unauthorized "
-				"- from %s\n", client->host);
-		}
-		return WS_UNAUTHORIZED;
 	case 404:
-		if (!client->suppress_connection_msgs) {
-			ast_log(LOG_ERROR, "Received response 404 - Request URL not "
-				"found - from %s\n", client->host);
-		}
+		ast_log(LOG_ERROR, "Received response 404 - Request URL not "
+			"found - from %s\n", client->host);
 		return WS_URL_NOT_FOUND;
 	}
 
-	if (!client->suppress_connection_msgs) {
-		ast_log(LOG_ERROR, "Invalid HTTP response code %d from %s\n",
-			response_code, client->host);
-	}
+	ast_log(LOG_ERROR, "Invalid HTTP response code %d from %s\n",
+		response_code, client->host);
 	return WS_INVALID_RESPONSE;
 }
 
@@ -1439,49 +1419,29 @@ static enum ast_websocket_result websocket_client_handshake_get_response(
 		WS_OK : WS_HEADER_MISSING;
 }
 
-#define optional_header_spec "%s%s%s"
-#define print_optional_header(test, name, value) \
-	test ? name : "", \
-	test ? value : "", \
-	test ? "\r\n" : ""
-
 static enum ast_websocket_result websocket_client_handshake(
 	struct websocket_client *client)
 {
-	size_t protocols_len = 0;
-	struct ast_variable *auth_header = NULL;
-	size_t res;
+	char protocols[100] = "";
 
-	if (!ast_strlen_zero(client->userinfo)) {
-		auth_header = ast_http_create_basic_auth_header(client->userinfo, NULL);
-		if (!auth_header) {
-			ast_log(LOG_ERROR, "Unable to allocate client websocket userinfo\n");
-			return WS_ALLOCATE_ERROR;
-		}
+	if (!ast_strlen_zero(client->protocols)) {
+		sprintf(protocols, "Sec-WebSocket-Protocol: %s\r\n",
+			client->protocols);
 	}
 
-	protocols_len = client->protocols ? strlen(client->protocols) : 0;
-
-	res = ast_iostream_printf(client->ser->stream,
-		"GET /%s HTTP/1.1\r\n"
-		"Sec-WebSocket-Version: %d\r\n"
-		"Upgrade: websocket\r\n"
-		"Connection: Upgrade\r\n"
-		"Host: %s\r\n"
-		optional_header_spec
-		optional_header_spec
-		"Sec-WebSocket-Key: %s\r\n"
-		"\r\n",
-		client->resource_name ? ast_str_buffer(client->resource_name) : "",
-		client->version,
-		client->host,
-		print_optional_header(auth_header, "Authorization: ", auth_header->value),
-		print_optional_header(protocols_len, "Sec-WebSocket-Protocol: ", client->protocols),
-		client->key
-	);
-
-	ast_variables_destroy(auth_header);
-	if (res < 0) {
+	if (ast_iostream_printf(client->ser->stream,
+			"GET /%s HTTP/1.1\r\n"
+			"Sec-WebSocket-Version: %d\r\n"
+			"Upgrade: websocket\r\n"
+			"Connection: Upgrade\r\n"
+			"Host: %s\r\n"
+			"Sec-WebSocket-Key: %s\r\n"
+			"%s\r\n",
+			client->resource_name ? ast_str_buffer(client->resource_name) : "",
+			client->version,
+			client->host,
+			client->key,
+			protocols) < 0) {
 		ast_log(LOG_ERROR, "Failed to send handshake.\n");
 		return WS_WRITE_ERROR;
 	}
@@ -1603,70 +1563,6 @@ int AST_OPTIONAL_API_NAME(ast_websocket_write_string)
 	 */
 	return ast_websocket_write(ws, AST_WEBSOCKET_OPCODE_TEXT,
 				   (char *)buf, len);
-}
-
-const char *websocket_result_string_map[] = {
-	[WS_OK] = "OK",
-	[WS_ALLOCATE_ERROR] = "Allocation error",
-	[WS_KEY_ERROR] = "Key error",
-	[WS_URI_PARSE_ERROR] = "URI parse error",
-	[WS_URI_RESOLVE_ERROR] = "URI resolve error",
-	[WS_BAD_STATUS] = "Bad status line",
-	[WS_INVALID_RESPONSE] = "Invalid response code",
-	[WS_BAD_REQUEST] = "Bad request",
-	[WS_URL_NOT_FOUND] = "URL not found",
-	[WS_HEADER_MISMATCH] = "Header mismatch",
-	[WS_HEADER_MISSING] = "Header missing",
-	[WS_NOT_SUPPORTED] = "Not supported",
-	[WS_WRITE_ERROR] = "Write error",
-	[WS_CLIENT_START_ERROR] = "Client start error",
-	[WS_UNAUTHORIZED] = "Unauthorized"
-};
-
-const char *AST_OPTIONAL_API_NAME(ast_websocket_result_to_str)
-	(enum ast_websocket_result result)
-{
-	if (!ARRAY_IN_BOUNDS(result, websocket_result_string_map)) {
-		return "unknown";
-	}
-	return websocket_result_string_map[result];
-}
-
-struct status_map {
-	enum ast_websocket_status_code code;
-	const char *desc;
-};
-
-static const struct status_map websocket_status_map[] = {
-	{ AST_WEBSOCKET_STATUS_NORMAL, "Normal" },
-	{ AST_WEBSOCKET_STATUS_GOING_AWAY, "Going away" },
-	{ AST_WEBSOCKET_STATUS_PROTOCOL_ERROR, "Protocol error" },
-	{ AST_WEBSOCKET_STATUS_UNSUPPORTED_DATA, "Unsupported data" },
-	{ AST_WEBSOCKET_STATUS_RESERVED_1004, "reserved 1004" },
-	{ AST_WEBSOCKET_STATUS_RESERVED_1005, "reserved 1005" },
-	{ AST_WEBSOCKET_STATUS_RESERVED_1006, "reserved 1006" },
-	{ AST_WEBSOCKET_STATUS_INVALID_FRAME, "Invalid frame" },
-	{ AST_WEBSOCKET_STATUS_POLICY_VIOLATION, "Policy violation" },
-	{ AST_WEBSOCKET_STATUS_TOO_BIG, "Data too big" },
-	{ AST_WEBSOCKET_STATUS_MANDATORY_EXT, "Mandatory extension" },
-	{ AST_WEBSOCKET_STATUS_INTERNAL_ERROR, "Internal error" },
-	{ AST_WEBSOCKET_STATUS_RESERVED_1012, "reserved 1012" },
-	{ AST_WEBSOCKET_STATUS_RESERVED_1013, "reserved 1013" },
-	{ AST_WEBSOCKET_STATUS_BAD_GATEWAY, "Bad gateway" },
-	{ AST_WEBSOCKET_STATUS_RESERVED_1015, "reserved 1015" },
-};
-
-const char *AST_OPTIONAL_API_NAME(ast_websocket_status_to_str)
-	(enum ast_websocket_status_code code)
-{
-	int i;
-
-	for (i = 0; i < ARRAY_LEN(websocket_status_map); i++) {
-		if (websocket_status_map[i].code == code)
-			return websocket_status_map[i].desc;
-	}
-
-	return "Unknown";
 }
 
 static int load_module(void)
